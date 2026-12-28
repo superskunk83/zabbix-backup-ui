@@ -6,7 +6,10 @@ After installation, the host menu of your Zabbix server (Monitoring → Hosts, m
 **Backup → Backup Zabbix configuration** entry. Click it, confirm, and the result is shown in the script output
 window, with an optional Telegram notification. It also runs from the command line or from cron.
 
-Each run creates `/var/backups/zabbix-ui/zabbix-conf-YYYYMMDD-HHMMSS.tar.gz` (the last 10 are kept) with:
+Each run creates an archive in `/var/backups/zabbix-ui/`: `zabbix-conf-YYYYMMDD-HHMMSS.tar.gz` when run from
+the command line or cron, `zabbix-ui-conf-YYYYMMDD-HHMMSS.tar.gz` when requested from the frontend. The two kinds
+rotate separately (the last `KEEP`, default 10, of each), so frontend clicks can never push out the scheduled
+backups. Each archive contains:
 
 | Folder | Content | Use it to |
 |---|---|---|
@@ -34,7 +37,10 @@ systemd:   zabbix-backup-ui.path sees the file → zabbix-backup-ui.service (roo
 - It can write only to `/var/lib/zabbix-backup-ui/queue/`. The root side never reads what is written there: it only
   deletes the request file, so planted symlinks or odd file contents have no effect. The result shown in the
   frontend is written by root to `/var/lib/zabbix-backup-ui/` (root:zabbix 750), where `zabbix` cannot write.
-- Requests are rate limited (`MIN_INTERVAL`, default 60 s) and never run in parallel.
+- Requests are rate limited (`MIN_INTERVAL`, default 60 s, failed attempts included) and a lock lets only one
+  backup run at a time, whoever started it (frontend, cron, command line).
+- A backup is reported as successful only if the database dump, the file copy and the archive check (`gzip -t`)
+  all succeeded. It is built in `DEST` and moved in place only at the end.
 - The frontend entry is limited to one host group and one user group (`ZBX_USERGROUP`, plus Super admins).
   If the user group does not exist the installer stops instead of opening the entry to everyone.
 - The root side refuses a config file not owned by root or writable by others, an `http://` API URL that is not
@@ -42,7 +48,8 @@ systemd:   zabbix-backup-ui.path sees the file → zabbix-backup-ui.service (roo
 - The service runs in a systemd sandbox (`ProtectSystem=full`, `PrivateTmp`, `NoNewPrivileges`, ...). Because of
   `ProtectSystem=full`, `DEST` cannot be under `/usr`, `/boot` or `/etc`.
 - Anything running as the `zabbix` user (zabbix-server, and zabbix-agent2 if it runs on the same host) can request
-  a backup. That is the whole extent of it.
+  a backup. Repeated requests can replace the older **frontend** archives with copies of the current state, but
+  not the scheduled ones: **schedule a backup** (see below) so a known-good history is always kept.
 
 ## Requirements
 
@@ -73,8 +80,10 @@ sudo /usr/local/sbin/zabbix-backup-ui     # first test from the command line
 The entry is limited to the host group of the `ZBX_SERVER_HOST` host and to the `ZBX_USERGROUP` user group
 (Super admins can always run it). Running `install.sh` again updates it instead of creating a duplicate.
 
-A scheduled backup too? Add a cron line, for example:
-`30 3 * * 0 root /usr/local/sbin/zabbix-backup-ui >/dev/null 2>&1`
+**Schedule a backup too** (recommended: these archives are the history that frontend requests cannot rotate away):
+```bash
+echo '30 3 * * * root /usr/local/sbin/zabbix-backup-ui >/dev/null 2>&1' | sudo tee /etc/cron.d/zabbix-backup-ui
+```
 
 ## Notes
 
@@ -84,8 +93,16 @@ A scheduled backup too? Add a cron line, for example:
 - The frontend waits at most 60 seconds for a script. The request helper waits 45: if the backup takes longer,
   the window says it has started and the result arrives only by notification and in the log.
 - Logs: `/var/log/zabbix-backup-ui.log` and `journalctl -u zabbix-backup-ui`.
-- **The archives contain secrets**: the database password, your API token (the config file is included),
-  media type tokens. They are root-only (600); copy them off the server in a safe way.
+- **The archives contain secrets and are not encrypted**: the database password, your API token (the config file
+  is included), media type tokens, and in the database dump also user password hashes, active sessions and the
+  values of secret macros. They are root-only (600).
+- **Copy them off the server, encrypted**: a backup that lives only on the machine it protects is lost with it.
+  For example with [age](https://github.com/FiloSottile/age) and a public key, so the server cannot decrypt them:
+  `age -r age1yourpublickey... -o zabbix-conf.tar.gz.age zabbix-conf-....tar.gz`
+- `DEST` needs free space for about twice an archive: the work files are kept there, not in `/tmp`
+  (a RAM disk on recent distributions).
+- Not supported: database TLS options (`DBTLS*`) for a remote database. The frontend entry is found again by
+  its name: do not create another global script called "Backup Zabbix configuration".
 - **TimescaleDB**: history data lives in chunk tables that `--exclude-table-data` does not skip, so the dump
   can be large. Not handled.
 - Database credentials stored in a Vault (`DBVaultPath`) are not supported.

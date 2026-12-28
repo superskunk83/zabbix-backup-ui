@@ -29,7 +29,9 @@ class ApiError(Exception): pass
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Never follow redirects: urllib would resend the Authorization header to the new location."""
     def redirect_request(self, *a, **k): return None
-_opener = urllib.request.build_opener(_NoRedirect)
+# on localhost ignore http_proxy: the token would go to the proxy in clear text
+_opener = urllib.request.build_opener(_NoRedirect, *([urllib.request.ProxyHandler({})] if _u.scheme == 'http' else []))
+_tg_opener = urllib.request.build_opener(_NoRedirect)
 
 def api(method, params, tok=None, timeout=60):
     h = {'Content-Type': 'application/json-rpc'}
@@ -98,7 +100,8 @@ def export(folder):
     os.makedirs(folder, exist_ok=True)
     errors, done = [], []
     with Session() as tok:
-        size = int(CFG.get('EXPORT_BATCH') or 20)
+        size = CFG.get('EXPORT_BATCH') or '20'
+        size = max(1, int(size)) if size.isdecimal() else 20
         for name, key, method, field, extra in EXPORT:
             try:
                 objs = api(method, dict({'output': [field, 'name']}, **extra), tok)
@@ -144,7 +147,7 @@ def notify(text):
     token, chat = CFG.get('TG_TOKEN'), CFG.get('TG_CHAT')
     if not (token and chat): return  # notifications disabled
     data = urllib.parse.urlencode({'chat_id': chat, 'text': text, 'disable_web_page_preview': 'true'}).encode()
-    try: _opener.open(f'https://api.telegram.org/bot{token}/sendMessage', data, timeout=20)
+    try: _tg_opener.open(f'https://api.telegram.org/bot{token}/sendMessage', data, timeout=20)
     except Exception: raise SystemExit('Telegram notification failed')  # no URL (with the token) in the logs
 
 # ---------------------------------------------------------------- frontend global script
@@ -153,7 +156,9 @@ def create_script(cmd, name):
         server = CFG.get('ZBX_SERVER_HOST') or 'Zabbix server'
         h = api('host.get', {'output': ['hostid', 'host'], 'selectHostGroups': ['groupid', 'name'],
                              'filter': {'host': server}}, tok)
-        groups = h[0]['hostgroups'] if h else []
+        if not h:  # fail closed: groupid 0 would show the entry on every host
+            raise SystemExit(f"Host '{server}' not found: set ZBX_SERVER_HOST in {CONF}.")
+        groups = h[0]['hostgroups']
         g = next((x for x in groups if x['name'] == 'Zabbix servers'), groups[0] if groups else None)
         ugname = CFG.get('ZBX_USERGROUP') or 'Zabbix administrators'
         ug = api('usergroup.get', {'output': ['usrgrpid', 'name'], 'filter': {'name': ugname}}, tok)

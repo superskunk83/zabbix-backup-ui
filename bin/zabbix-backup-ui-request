@@ -3,7 +3,8 @@
 # It only drops a request file; the backup itself runs as root through a systemd path unit.
 # Waits up to 45 s for the result (the frontend gives up after 60 s).
 SPOOL=/var/lib/zabbix-backup-ui
-if systemctl is-active --quiet zabbix-backup-ui.service 2>/dev/null; then
+# a oneshot service is "activating" while it runs, never "active"
+if [ "$(systemctl is-active zabbix-backup-ui.service 2>/dev/null)" = activating ]; then
     echo "A backup is already running: check the notification or the log."; exit 0
 fi
 T0=$(date +%s%N)
@@ -19,6 +20,9 @@ while [ $i -lt 90 ]; do
     fi
     sleep 0.5; i=$((i+1))
 done
+if [ -e "$SPOOL/queue/request" ]; then
+    echo "The backup did NOT start. Check on the server: systemctl status zabbix-backup-ui.path"; exit 1
+fi
 echo "Backup started, but it is taking longer than usual."
 echo "Check the notification or run on the server: journalctl -u zabbix-backup-ui"
 exit 0

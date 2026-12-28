@@ -1,9 +1,13 @@
 [Unit]
 Description=Zabbix configuration backup (requested from the frontend)
 After=mariadb.service mysql.service postgresql.service zabbix-server.service
+# requests are rate limited by the script: hitting the default limit (5 in 10 s) would disable the path unit
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+# at most one start per second, even if the queue is refilled at once
+ExecStartPre=/bin/sleep 1
 ExecStart=/usr/local/sbin/zabbix-backup-ui --from-ui
 TimeoutStartSec=30min
 Nice=10
@@ -12,6 +16,9 @@ IOSchedulingClass=idle
 ProtectSystem=full
 PrivateTmp=yes
 NoNewPrivileges=yes
+PrivateDevices=yes
+SystemCallArchitectures=native
+UMask=0077
 RestrictSUIDSGID=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

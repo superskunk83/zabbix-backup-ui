@@ -1,0 +1,19 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          shellcheck -S warning install.sh sbin/zabbix-backup-ui
+          shellcheck -s sh -S warning bin/zabbix-backup-ui-request
+      - name: python
+        run: |
+          python3 -m py_compile lib/zbx_backup_api.py
+          pipx run bandit -q -ll lib/zbx_backup_api.py
+      - name: systemd units
+        run: systemd-analyze verify --man=no systemd/zabbix-backup-ui.path systemd/zabbix-backup-ui.service 2>&1 | grep -v 'is not executable\|No such file' || true

@@ -18,7 +18,7 @@ NAME='Backup Zabbix configuration'
 if [ "${1:-}" = "--uninstall" ]; then
     [ -r "$LIB/zbx_backup_api.py" ] && python3 -I "$LIB/zbx_backup_api.py" --delete-script "$NAME" || true
     systemctl disable --now zabbix-backup-ui.path 2>/dev/null || true
-    rm -f /etc/systemd/system/zabbix-backup-ui.path /etc/systemd/system/zabbix-backup-ui.service \
+    rm -f /etc/systemd/system/zabbix-backup-ui.path /etc/systemd/system/zabbix-backup-ui.service /etc/logrotate.d/zabbix-backup-ui \
           /usr/local/sbin/zabbix-backup-ui "$HELPER"
     rm -rf "$LIB" "$SPOOL"
     systemctl daemon-reload
@@ -41,6 +41,10 @@ install -d -m 750 -o root -g zabbix "$SPOOL"
 install -d -m 770 -o root -g zabbix "$SPOOL/queue"
 rm -f "$SPOOL/request" "$SPOOL/request.tmp" "$SPOOL/result.tmp"   # leftovers of older versions
 install -m 644 systemd/zabbix-backup-ui.path systemd/zabbix-backup-ui.service /etc/systemd/system/
+if [ -d /etc/logrotate.d ]; then
+    printf '/var/log/zabbix-backup-ui.log {\n    monthly\n    rotate 6\n    compress\n    missingok\n    notifempty\n    create 600 root root\n}\n' \
+        > /etc/logrotate.d/zabbix-backup-ui
+fi
 systemctl daemon-reload
 systemctl enable zabbix-backup-ui.path >/dev/null 2>&1
 systemctl restart zabbix-backup-ui.path

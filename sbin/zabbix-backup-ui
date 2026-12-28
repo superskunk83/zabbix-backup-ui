@@ -18,8 +18,19 @@ LOG=/var/log/zabbix-backup-ui.log
 
 # KEY=value reader (the config file is never sourced)
 cfg() { local v; v=$(grep -E "^[[:space:]]*$1=" "$2" 2>/dev/null | tail -1 | cut -d= -f2-); v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}; printf '%s' "$v"; }
+# zabbix_server.conf reader: like Zabbix itself, allows spaces around "=", follows Include and keeps quotes
+zcfg() {
+    local inc files=("$ZCONF") f
+    while IFS= read -r inc; do
+        [ -d "$inc" ] && inc="$inc/*"
+        while IFS= read -r f; do [ -f "$f" ] && files+=("$f"); done < <(compgen -G "$inc")
+    done < <(sed -nE 's/^[[:space:]]*Include[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$/\1/p' "$ZCONF")
+    sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(.*)$/\1/p" "${files[@]}" | tail -1 | sed -E 's/[[:space:]]+$//' | tr -d '\n'
+}
 
 [ "$(id -u)" = 0 ] || { echo "Run as root."; exit 1; }
+# empty the queue before anything can fail: a leftover request makes the path unit restart us until systemd gives up
+[ "${1:-}" = "--from-ui" ] && find "$SPOOL/queue" -mindepth 1 -xdev -delete 2>/dev/null
 [ -r "$CONF" ] || { echo "Missing $CONF"; exit 1; }
 # the config decides what root reads and where it writes: refuse it if someone else could have changed it
 if [ "$(stat -c %u "$CONF")" != 0 ] || [ -n "$(find "$CONF" -perm /022)" ]; then
@@ -28,7 +39,9 @@ fi
 [ -r "$ZCONF" ] || { echo "Missing $ZCONF"; exit 1; }
 DEST=$(cfg DEST "$CONF"); DEST=${DEST:-/var/backups/zabbix-ui}
 KEEP=$(cfg KEEP "$CONF"); [[ "$KEEP" =~ ^[0-9]+$ ]] && [ "$KEEP" -gt 0 ] || KEEP=10
+KEEP=$((10#$KEEP))
 MIN_INTERVAL=$(cfg MIN_INTERVAL "$CONF"); [[ "$MIN_INTERVAL" =~ ^[0-9]+$ ]] || MIN_INTERVAL=60
+MIN_INTERVAL=$((10#$MIN_INTERVAL))
 read -r -a EXTRA <<< "$(cfg EXTRA_PATHS "$CONF")"
 
 # $SPOOL (root:zabbix 750) is written only by root; $SPOOL/queue (root:zabbix 770) is where the zabbix
@@ -37,9 +50,6 @@ read -r -a EXTRA <<< "$(cfg EXTRA_PATHS "$CONF")"
 ID=""; ORIGIN="from the command line"
 if [ "${1:-}" = "--from-ui" ]; then
     ID=$(date +%s%N)
-    # empty the queue whatever was put there (files, symlinks, directories): -delete never follows symlinks,
-    # and a leftover would make the path unit start the service again and again
-    find "$SPOOL/queue" -mindepth 1 -xdev -delete 2>/dev/null
     ORIGIN="from the Zabbix frontend"
 fi
 
@@ -59,16 +69,28 @@ result() {   # result ok|error "text" [quiet]
 $text" >/dev/null 2>>"$LOG" || log "notification not sent"
 }
 
-# a request flood from the frontend must not turn into back-to-back backups
-if [ -n "$ID" ] && [ "$MIN_INTERVAL" -gt 0 ] && [ -d "$DEST" ]; then
-    LAST=$(find "$DEST" -maxdepth 1 -name 'zabbix-conf-*.tar.gz' -newermt "@$(( $(date +%s) - MIN_INTERVAL ))" 2>/dev/null | head -1)
-    if [ -n "$LAST" ]; then
-        result error "Skipped: the last backup is less than ${MIN_INTERVAL} s old ($LAST)." quiet; exit 0
+# one run at a time, whoever starts it (frontend, cron, command line)
+exec 9>/run/zabbix-backup-ui.lock
+flock -n 9 || { result error "Skipped: another backup is running." quiet; exit 0; }
+
+# a request flood from the frontend must not turn into back-to-back backups: failed attempts count too
+STAMP="$SPOOL/.last-ui-run"
+if [ -n "$ID" ]; then
+    AGE=$(( $(date +%s) - $(stat -c %Y "$STAMP" 2>/dev/null || echo 0) ))
+    if [ "$AGE" -ge 0 ] && [ "$AGE" -lt "$MIN_INTERVAL" ]; then
+        result error "Skipped: the last request is less than ${MIN_INTERVAL} s old." quiet; exit 0
     fi
+    touch "$STAMP"
 fi
 
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+# work next to the archives, not in /tmp: it is a RAM disk on Debian 13
+[ -d "$DEST" ] || ( umask 077; mkdir -p "$DEST" )
+rm -rf "${DEST:?}"/.work.*      # left by a killed run (we hold the lock)
+T=$(mktemp -d "$DEST/.work.XXXXXX") || { result error "Cannot write to $DEST"; exit 1; }
+trap 'rm -rf "${T:?}"' EXIT
 D=$(date +%Y%m%d-%H%M%S)
+# frontend requests rotate only their own archives: they can never push out the scheduled ones
+KIND=zabbix-conf; [ -n "$ID" ] && KIND=zabbix-ui-conf
 W="$T/zabbix-conf-$D"; mkdir -p "$W/db" "$W/files"
 START=$(date +%s)
 log "backup started $ORIGIN"
@@ -79,34 +101,35 @@ DB_TYPE=$(cfg DB_TYPE "$CONF")      # mysql | pgsql; empty = detect
 if [ -z "$DB_TYPE" ]; then
     if pkg zabbix-server-pgsql; then DB_TYPE=pgsql
     elif pkg zabbix-server-mysql; then DB_TYPE=mysql
-    elif [ "$(cfg DBPort "$ZCONF")" = 5432 ]; then DB_TYPE=pgsql
+    elif [ "$(zcfg DBPort)" = 5432 ]; then DB_TYPE=pgsql
     elif command -v mariadb-dump >/dev/null || command -v mysqldump >/dev/null; then DB_TYPE=mysql
     elif command -v pg_dump >/dev/null; then DB_TYPE=pgsql
     fi
 fi
-DB_NAME=$(cfg DBName "$ZCONF"); DB_NAME=${DB_NAME:-zabbix}
+DB_NAME=$(zcfg DBName); DB_NAME=${DB_NAME:-zabbix}
 [[ "$DB_NAME" =~ ^[A-Za-z0-9_$-]+$ ]] || { result error "Unexpected DBName in $ZCONF"; exit 1; }
-DB_USER=$(cfg DBUser "$ZCONF")
-DB_PASS=$(cfg DBPassword "$ZCONF")
-DB_HOST=$(cfg DBHost "$ZCONF")
-DB_PORT=$(cfg DBPort "$ZCONF")
-DB_SOCK=$(cfg DBSocket "$ZCONF")
+DB_USER=$(zcfg DBUser)
+DB_PASS=$(zcfg DBPassword)
+DB_HOST=$(zcfg DBHost)
+DB_PORT=$(zcfg DBPort)
+DB_SOCK=$(zcfg DBSocket)
 BIG="history history_uint history_str history_log history_text history_bin history_json trends trends_uint auditlog"
 
 dump_mysql() {
-    local DUMP CLI CNF="$T/my.cnf" ign="" structonly="" t
+    local DUMP CLI CNF="$T/my.cnf" ign="" structonly="" t p
     DUMP=$(command -v mariadb-dump || command -v mysqldump) || { echo "mysqldump not found"; return 1; }
     CLI=$(command -v mariadb || command -v mysql) || { echo "mysql client not found"; return 1; }
     {   echo "[client]"
         # empty password = connect as root through the local socket (unix_socket auth)
-        if [ -n "$DB_PASS" ]; then echo "user=${DB_USER:-zabbix}"; echo "password=$DB_PASS"; fi
+        if [ -n "$DB_PASS" ]; then echo "user=${DB_USER:-zabbix}"; p=${DB_PASS//\\/\\\\}; echo "password=\"${p//\"/\\\"}\""; fi
         [ -n "$DB_HOST" ] && [ "$DB_HOST" != localhost ] && echo "host=$DB_HOST"
         [ -n "$DB_PORT" ] && echo "port=$DB_PORT"
         [ -n "$DB_SOCK" ] && echo "socket=$DB_SOCK"
     } > "$CNF"
     local have
-    have=" $("$CLI" --defaults-extra-file="$CNF" -N -e "SELECT table_name FROM information_schema.tables WHERE table_schema='$DB_NAME'" | tr '\n' ' ') "
-    [ "$have" = "  " ] && { echo "no tables found in database '$DB_NAME'"; return 1; }
+    have=$("$CLI" --defaults-extra-file="$CNF" -N -e "SELECT table_name FROM information_schema.tables WHERE table_schema='$DB_NAME'") || return 1
+    have=" $(tr '\n' ' ' <<< "$have") "
+    [ -z "${have// /}" ] && { echo "no tables found in database '$DB_NAME'"; return 1; }
     for t in $BIG; do
         case "$have" in *" $t "*) ign="$ign --ignore-table=$DB_NAME.$t"; structonly="$structonly $t";; esac
     done
@@ -148,9 +171,14 @@ for f in /etc/php/*/fpm/pool.d/zabbix-php-fpm.conf /etc/sudoers.d/*; do
     case "$f" in /etc/sudoers.d/*) grep -qs zabbix "$f" || continue ;; esac
     LIST+=("$f")
 done
+FILES=ok
 EXIST=(); for p in "${LIST[@]}"; do [ -e "$p" ] && EXIST+=("${p#/}"); done
 if [ ${#EXIST[@]} -gt 0 ]; then
-    tar -C / --exclude='*.log' --exclude='*.pid' -cf - "${EXIST[@]}" 2>/dev/null | tar -C "$W/files" -xf -
+    tar -C / --exclude='*.log' --exclude='*.pid' -cf - "${EXIST[@]}" 2>"$T/files.err" | tar -C "$W/files" -xf - 2>>"$T/files.err"
+    st=("${PIPESTATUS[@]}")     # 1 from the first tar = a file changed while being read: acceptable
+    if [ "${st[0]}" -gt 1 ] || [ "${st[1]}" -ne 0 ]; then
+        FILES=incomplete; log "file copy: $(tail -3 "$T/files.err" | tr '\n' ' ')"
+    fi
 fi
 VERSION=$(zabbix_server -V 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -1)
 VERSION=${VERSION:-unknown}
@@ -179,19 +207,21 @@ export/  *.yaml  can be imported one at a time from the frontend (Data collectio
                  are not returned by the API), scripts, maintenances, discovery, regexps, settings.
                  Reference copy: Zabbix has no import for these, recreate them by hand or with the API.
 
-This archive contains secrets: the database password, the API credentials in etc/zabbix-backup-ui.conf,
-media type tokens. Keep it private.
+This archive contains secrets and is NOT encrypted: the database password, the API credentials in
+etc/zabbix-backup-ui.conf, media type tokens, and in the dump user password hashes, active sessions and secret
+macro values. Keep it private; encrypt it before copying it off the server.
 EOF
 
 # ------------------------------------------------------------------ 4) final archive and rotation
-OUT="$DEST/zabbix-conf-$D.tar.gz"
-mkdir -p "$DEST"; chmod 700 "$DEST"
-if ! tar -C "$T" -czf "$OUT" "zabbix-conf-$D"; then
-    rm -f "$OUT"; result error "Cannot write $OUT (disk full?)"; exit 1
+OUT="$DEST/$KIND-$D.tar.gz"
+if ! { tar -C "$T" -czf "$T/out.tar.gz" "zabbix-conf-$D" && gzip -t "$T/out.tar.gz" && chmod 600 "$T/out.tar.gz" && mv "$T/out.tar.gz" "$OUT"; }; then
+    result error "Cannot write $OUT (disk full?)"; exit 1
 fi
-chmod 600 "$OUT"
-ls -1t "$DEST"/zabbix-conf-*.tar.gz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f --
-N=$(ls -1 "$DEST"/zabbix-conf-*.tar.gz | wc -l)
+if [ "$FILES" != ok ]; then     # keep the older, complete archives
+    result error "INCOMPLETE backup: some server files were not copied (see $LOG). File: $OUT"; exit 1
+fi
+ls -1t "$DEST/$KIND"-*.tar.gz 2>/dev/null | tail -n +$((KEEP + 1)) | tr '\n' '\0' | xargs -0 -r rm -f --
+N=$(ls -1 "$DEST/$KIND"-*.tar.gz | wc -l)
 DUR=$(( $(date +%s) - START ))
 FREE=$(df -h --output=avail "$DEST" | tail -1 | tr -d ' ')
 SIZE=$(du -h "$OUT" | cut -f1)
