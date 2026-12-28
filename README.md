@@ -23,13 +23,22 @@ If one API section fails (for example a method your version does not have), the 
 
 ```
 frontend → zabbix-server runs /usr/local/bin/zabbix-backup-ui-request as user "zabbix"
-           it only writes a request file to /var/lib/zabbix-backup-ui/ and waits for the result
+           it only writes a request file to /var/lib/zabbix-backup-ui/queue/ and waits for the result
 systemd:   zabbix-backup-ui.path sees the file → zabbix-backup-ui.service (root)
            → /usr/local/sbin/zabbix-backup-ui → archive + result file (+ Telegram)
 ```
 
-The `zabbix` user gets no sudo rights and no access to the archives: it can only ask for a backup.
-While a backup is running, a second request is ignored.
+### Security model
+
+- The `zabbix` user gets **no sudo rights** and cannot read the archives (`DEST` is root-only, archives are 600).
+- It can write only to `/var/lib/zabbix-backup-ui/queue/`. The root side never reads what is written there: it only
+  deletes the request file, so planted symlinks or odd file contents have no effect. The result shown in the
+  frontend is written by root to `/var/lib/zabbix-backup-ui/` (root:zabbix 750), where `zabbix` cannot write.
+- Requests are rate limited (`MIN_INTERVAL`, default 60 s) and never run in parallel.
+- The frontend entry is limited to one host group and one user group (`ZBX_USERGROUP`, plus Super admins).
+  If the user group does not exist the installer stops instead of opening the entry to everyone.
+- Anything running as the `zabbix` user (zabbix-server, and zabbix-agent2 if it runs on the same host) can request
+  a backup. That is the whole extent of it.
 
 ## Requirements
 
@@ -65,6 +74,9 @@ A scheduled backup too? Add a cron line, for example:
 
 ## Notes
 
+- `EnableGlobalScripts=1` lets **every** global script with *Execute on: Zabbix server* run, so review
+  Alerts → Scripts and keep the right to edit them for Super admins only (the default).
+- If the API is not on localhost, use https: the token travels with every request.
 - The frontend waits at most 60 seconds for a script. The request helper waits 45: if the backup takes longer,
   the window says it has started and the result arrives only by notification and in the log.
 - Logs: `/var/log/zabbix-backup-ui.log` and `journalctl -u zabbix-backup-ui`.

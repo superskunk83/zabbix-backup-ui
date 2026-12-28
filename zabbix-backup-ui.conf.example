@@ -1,6 +1,7 @@
 # /etc/zabbix-backup-ui.conf  (root:root, mode 600)  -  KEY=value, no spaces around "="
 
-# Zabbix API, reachable from the server itself. Examples:
+# Zabbix API, reachable from the server itself (use https if it is not on localhost: the token travels in it).
+# Examples:
 #   http://127.0.0.1/zabbix/api_jsonrpc.php      (Apache, RHEL/Debian packages)
 #   http://127.0.0.1:8080/api_jsonrpc.php        (nginx packages, default port 8080)
 ZBX_API_URL=http://127.0.0.1/zabbix/api_jsonrpc.php
@@ -19,6 +20,8 @@ DB_TYPE=
 # Where the archives go and how many to keep
 DEST=/var/backups/zabbix-ui
 KEEP=10
+# Minimum seconds between two backups requested from the frontend (0 = no limit)
+MIN_INTERVAL=60
 
 # Host whose menu gets the "Backup" entry, and user group allowed to run it (Super admins always can)
 ZBX_SERVER_HOST=Zabbix server

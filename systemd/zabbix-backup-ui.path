@@ -3,7 +3,7 @@
 Description=Zabbix configuration backup requested from the frontend
 
 [Path]
-PathExists=/var/lib/zabbix-backup-ui/request
+PathExists=/var/lib/zabbix-backup-ui/queue/request
 Unit=zabbix-backup-ui.service
 
 [Install]

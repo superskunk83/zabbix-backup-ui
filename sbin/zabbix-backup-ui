@@ -24,27 +24,42 @@ cfg() { local v; v=$(grep -E "^[[:space:]]*$1=" "$2" 2>/dev/null | tail -1 | cut
 [ -r "$ZCONF" ] || { echo "Missing $ZCONF"; exit 1; }
 DEST=$(cfg DEST "$CONF"); DEST=${DEST:-/var/backups/zabbix-ui}
 KEEP=$(cfg KEEP "$CONF"); [[ "$KEEP" =~ ^[0-9]+$ ]] && [ "$KEEP" -gt 0 ] || KEEP=10
+MIN_INTERVAL=$(cfg MIN_INTERVAL "$CONF"); [[ "$MIN_INTERVAL" =~ ^[0-9]+$ ]] || MIN_INTERVAL=60
 read -r -a EXTRA <<< "$(cfg EXTRA_PATHS "$CONF")"
 
+# $SPOOL (root:zabbix 750) is written only by root; $SPOOL/queue (root:zabbix 770) is where the zabbix
+# user drops its request. The request content is never read: it is only deleted (unlink never follows symlinks).
+# ID = start time of this run; the frontend helper accepts a result whose ID is not older than its request.
 ID=""; ORIGIN="from the command line"
 if [ "${1:-}" = "--from-ui" ]; then
-    ID=$(head -c 40 "$SPOOL/request" 2>/dev/null | tr -cd '0-9')
-    rm -f "$SPOOL/request"
+    ID=$(date +%s%N)
+    rm -f "$SPOOL/queue/request"
     ORIGIN="from the Zabbix frontend"
 fi
 
 log() { echo "$(date '+%F %T') $*" | tee -a "$LOG" >&2; }
-result() {   # result ok|error "text"
-    local status=$1 text=$2
-    if [ -n "$ID" ]; then
-        { echo "ID=$ID"; echo "STATUS=$status"; echo "$text"; } > "$SPOOL/result.tmp"
-        chgrp zabbix "$SPOOL/result.tmp"; chmod 640 "$SPOOL/result.tmp"; mv "$SPOOL/result.tmp" "$SPOOL/result"
+result() {   # result ok|error "text" [quiet]
+    local status=$1 text=$2 quiet=${3:-}
+    if [ -n "$ID" ] && [ -d "$SPOOL" ] && [ ! -L "$SPOOL" ]; then
+        local tmp
+        tmp=$(mktemp "$SPOOL/.result.XXXXXX") && {
+            { echo "ID=$ID"; echo "STATUS=$status"; echo "$text"; } > "$tmp"
+            chgrp zabbix "$tmp"; chmod 640 "$tmp"; mv -f "$tmp" "$SPOOL/result"; }
     fi
     echo "$text"
+    [ -n "$quiet" ] && return 0
     local icon="✅"; [ "$status" = ok ] || icon="❌"
     python3 -I "$PY" --notify "$icon Zabbix configuration backup on $(hostname) ($ORIGIN)
 $text" >/dev/null 2>>"$LOG" || log "notification not sent"
 }
+
+# a request flood from the frontend must not turn into back-to-back backups
+if [ -n "$ID" ] && [ "$MIN_INTERVAL" -gt 0 ] && [ -d "$DEST" ]; then
+    LAST=$(find "$DEST" -maxdepth 1 -name 'zabbix-conf-*.tar.gz' -newermt "@$(( $(date +%s) - MIN_INTERVAL ))" 2>/dev/null | head -1)
+    if [ -n "$LAST" ]; then
+        result error "Skipped: the last backup is less than ${MIN_INTERVAL} s old ($LAST)." quiet; exit 0
+    fi
+fi
 
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 D=$(date +%Y%m%d-%H%M%S)
@@ -90,7 +105,9 @@ dump_mysql() {
     done
     # shellcheck disable=SC2086
     {   "$DUMP" --defaults-extra-file="$CNF" --single-transaction --quick --routines --triggers --no-tablespaces $ign "$DB_NAME" || return 1
-        [ -n "$structonly" ] && { "$DUMP" --defaults-extra-file="$CNF" --no-data --no-tablespaces "$DB_NAME" $structonly || return 1; }
+        if [ -n "$structonly" ]; then
+            "$DUMP" --defaults-extra-file="$CNF" --no-data --no-tablespaces "$DB_NAME" $structonly || return 1
+        fi
     } | gzip -6 > "$W/db/zabbix-mysql.sql.gz"
 }
 

@@ -36,10 +36,14 @@ install -m 755 bin/zabbix-backup-ui-request "$HELPER"
 install -m 700 sbin/zabbix-backup-ui /usr/local/sbin/zabbix-backup-ui
 install -d -m 755 "$LIB"
 install -m 700 lib/zbx_backup_api.py "$LIB/zbx_backup_api.py"
-install -d -m 770 -o root -g zabbix "$SPOOL"
+# $SPOOL: written by root only (result). $SPOOL/queue: the zabbix user drops its request here.
+install -d -m 750 -o root -g zabbix "$SPOOL"
+install -d -m 770 -o root -g zabbix "$SPOOL/queue"
+rm -f "$SPOOL/request" "$SPOOL/request.tmp" "$SPOOL/result.tmp"   # leftovers of older versions
 install -m 644 systemd/zabbix-backup-ui.path systemd/zabbix-backup-ui.service /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --now zabbix-backup-ui.path >/dev/null
+systemctl enable zabbix-backup-ui.path >/dev/null 2>&1
+systemctl restart zabbix-backup-ui.path
 
 if [ ! -e "$CONF" ]; then
     install -m 600 zabbix-backup-ui.conf.example "$CONF"

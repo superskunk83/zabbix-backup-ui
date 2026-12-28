@@ -146,9 +146,11 @@ def create_script(cmd, name):
         g = next((x for x in groups if x['name'] == 'Zabbix servers'), groups[0] if groups else None)
         ugname = CFG.get('ZBX_USERGROUP') or 'Zabbix administrators'
         ug = api('usergroup.get', {'output': ['usrgrpid', 'name'], 'filter': {'name': ugname}}, tok)
+        if not ug:  # fail closed: never fall back to "all users"
+            raise SystemExit(f"User group '{ugname}' not found: set ZBX_USERGROUP in {CONF} to an existing group.")
         par = {
             'name': name, 'type': 0, 'execute_on': 1, 'command': cmd, 'scope': 2, 'menu_path': 'Backup',
-            'groupid': g['groupid'] if g else '0', 'usrgrpid': ug[0]['usrgrpid'] if ug else '0', 'host_access': 3,
+            'groupid': g['groupid'] if g else '0', 'usrgrpid': ug[0]['usrgrpid'], 'host_access': 3,
             'confirmation': 'Back up the Zabbix configuration now? It usually takes 10-30 seconds.',
             'description': 'Saves the Zabbix configuration (no history) on the Zabbix server. Installed by zabbix-backup-ui.',
         }
@@ -158,7 +160,7 @@ def create_script(cmd, name):
         else:
             api('script.create', par, tok); what = 'created'
         where = f"on host '{h[0]['host']}' (group '{g['name']}')" if h and g else f"on ALL hosts (host '{server}' not found)"
-        who = f"user group '{ugname}'" if ug else f"ALL users with write access (user group '{ugname}' not found)"
+        who = f"user group '{ugname}'"
         print(f"Global script '{name}' {what} {where}, menu 'Backup'; allowed: {who} and Super admins.")
 
 def delete_script(name):
