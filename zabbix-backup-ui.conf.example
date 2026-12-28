@@ -1,0 +1,36 @@
+# /etc/zabbix-backup-ui.conf  (root:root, mode 600)  -  KEY=value, no spaces around "="
+
+# Zabbix API, reachable from the server itself. Examples:
+#   http://127.0.0.1/zabbix/api_jsonrpc.php      (Apache, RHEL/Debian packages)
+#   http://127.0.0.1:8080/api_jsonrpc.php        (nginx packages, default port 8080)
+ZBX_API_URL=http://127.0.0.1/zabbix/api_jsonrpc.php
+
+# Preferred: an API token (Users > API tokens) of a Super admin user.
+# The export reads users, roles, authentication settings, etc., so a Super admin is needed for a full export.
+ZBX_API_TOKEN=
+# Alternative to the token: username and password
+ZBX_API_USER=
+ZBX_API_PASS=
+
+# Database type: mysql (also MariaDB) or pgsql. Empty = detect from the zabbix-server-* package.
+# DB connection settings are read from /etc/zabbix/zabbix_server.conf.
+DB_TYPE=
+
+# Where the archives go and how many to keep
+DEST=/var/backups/zabbix-ui
+KEEP=10
+
+# Host whose menu gets the "Backup" entry, and user group allowed to run it (Super admins always can)
+ZBX_SERVER_HOST=Zabbix server
+ZBX_USERGROUP=Zabbix administrators
+
+# Extra files or folders to include (space separated). Missing ones are skipped.
+EXTRA_PATHS=
+
+# Objects per configuration.export call. Lower it if templates fail with "HTTP Error 500"
+# (PHP memory_limit / max_execution_time of the frontend).
+EXPORT_BATCH=20
+
+# Optional Telegram notification with the result (leave empty to disable)
+TG_TOKEN=
+TG_CHAT=

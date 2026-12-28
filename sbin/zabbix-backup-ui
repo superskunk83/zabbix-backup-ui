@@ -1,0 +1,178 @@
+#!/usr/bin/env bash
+# zabbix-backup-ui [--from-ui] - backup of the Zabbix configuration (no history/trends).
+# Run as root: by hand, from cron, or by zabbix-backup-ui.service when requested from the frontend.
+#
+# Each archive contains:
+#   db/        database dump without history, trends and audit log data (table structure is kept)
+#   files/     /etc/zabbix, alert/external scripts, web server config for Zabbix, EXTRA_PATHS
+#   export/    readable export from the API: YAML (configuration.export) and JSON (dashboards, actions, users...)
+#   RESTORE.txt
+set -uo pipefail
+umask 077
+
+CONF=/etc/zabbix-backup-ui.conf
+SPOOL=/var/lib/zabbix-backup-ui
+PY=/usr/local/lib/zabbix-backup-ui/zbx_backup_api.py
+ZCONF=/etc/zabbix/zabbix_server.conf
+LOG=/var/log/zabbix-backup-ui.log
+
+# KEY=value reader (the config file is never sourced)
+cfg() { local v; v=$(grep -E "^[[:space:]]*$1=" "$2" 2>/dev/null | tail -1 | cut -d= -f2-); v=${v%\"}; v=${v#\"}; v=${v%\'}; v=${v#\'}; printf '%s' "$v"; }
+
+[ "$(id -u)" = 0 ] || { echo "Run as root."; exit 1; }
+[ -r "$CONF" ] || { echo "Missing $CONF"; exit 1; }
+[ -r "$ZCONF" ] || { echo "Missing $ZCONF"; exit 1; }
+DEST=$(cfg DEST "$CONF"); DEST=${DEST:-/var/backups/zabbix-ui}
+KEEP=$(cfg KEEP "$CONF"); [[ "$KEEP" =~ ^[0-9]+$ ]] && [ "$KEEP" -gt 0 ] || KEEP=10
+read -r -a EXTRA <<< "$(cfg EXTRA_PATHS "$CONF")"
+
+ID=""; ORIGIN="from the command line"
+if [ "${1:-}" = "--from-ui" ]; then
+    ID=$(head -c 40 "$SPOOL/request" 2>/dev/null | tr -cd '0-9')
+    rm -f "$SPOOL/request"
+    ORIGIN="from the Zabbix frontend"
+fi
+
+log() { echo "$(date '+%F %T') $*" | tee -a "$LOG" >&2; }
+result() {   # result ok|error "text"
+    local status=$1 text=$2
+    if [ -n "$ID" ]; then
+        { echo "ID=$ID"; echo "STATUS=$status"; echo "$text"; } > "$SPOOL/result.tmp"
+        chgrp zabbix "$SPOOL/result.tmp"; chmod 640 "$SPOOL/result.tmp"; mv "$SPOOL/result.tmp" "$SPOOL/result"
+    fi
+    echo "$text"
+    local icon="✅"; [ "$status" = ok ] || icon="❌"
+    python3 -I "$PY" --notify "$icon Zabbix configuration backup on $(hostname) ($ORIGIN)
+$text" >/dev/null 2>>"$LOG" || log "notification not sent"
+}
+
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+D=$(date +%Y%m%d-%H%M%S)
+W="$T/zabbix-conf-$D"; mkdir -p "$W/db" "$W/files"
+START=$(date +%s)
+log "backup started $ORIGIN"
+
+# ------------------------------------------------------------------ 1) database
+pkg() { dpkg -s "$1" >/dev/null 2>&1 || rpm -q "$1" >/dev/null 2>&1; }
+DB_TYPE=$(cfg DB_TYPE "$CONF")      # mysql | pgsql; empty = detect
+if [ -z "$DB_TYPE" ]; then
+    if pkg zabbix-server-pgsql; then DB_TYPE=pgsql
+    elif pkg zabbix-server-mysql; then DB_TYPE=mysql
+    elif [ "$(cfg DBPort "$ZCONF")" = 5432 ]; then DB_TYPE=pgsql
+    elif command -v mariadb-dump >/dev/null || command -v mysqldump >/dev/null; then DB_TYPE=mysql
+    elif command -v pg_dump >/dev/null; then DB_TYPE=pgsql
+    fi
+fi
+DB_NAME=$(cfg DBName "$ZCONF"); DB_NAME=${DB_NAME:-zabbix}
+DB_USER=$(cfg DBUser "$ZCONF")
+DB_PASS=$(cfg DBPassword "$ZCONF")
+DB_HOST=$(cfg DBHost "$ZCONF")
+DB_PORT=$(cfg DBPort "$ZCONF")
+DB_SOCK=$(cfg DBSocket "$ZCONF")
+BIG="history history_uint history_str history_log history_text history_bin history_json trends trends_uint auditlog"
+
+dump_mysql() {
+    local DUMP CLI CNF="$T/my.cnf" ign="" structonly="" t
+    DUMP=$(command -v mariadb-dump || command -v mysqldump) || { echo "mysqldump not found"; return 1; }
+    CLI=$(command -v mariadb || command -v mysql) || { echo "mysql client not found"; return 1; }
+    {   echo "[client]"
+        # empty password = connect as root through the local socket (unix_socket auth)
+        if [ -n "$DB_PASS" ]; then echo "user=${DB_USER:-zabbix}"; echo "password=$DB_PASS"; fi
+        [ -n "$DB_HOST" ] && [ "$DB_HOST" != localhost ] && echo "host=$DB_HOST"
+        [ -n "$DB_PORT" ] && echo "port=$DB_PORT"
+        [ -n "$DB_SOCK" ] && echo "socket=$DB_SOCK"
+    } > "$CNF"
+    local have
+    have=" $("$CLI" --defaults-extra-file="$CNF" -N -e "SELECT table_name FROM information_schema.tables WHERE table_schema='$DB_NAME'" | tr '\n' ' ') "
+    [ "$have" = "  " ] && { echo "no tables found in database '$DB_NAME'"; return 1; }
+    for t in $BIG; do
+        case "$have" in *" $t "*) ign="$ign --ignore-table=$DB_NAME.$t"; structonly="$structonly $t";; esac
+    done
+    # shellcheck disable=SC2086
+    {   "$DUMP" --defaults-extra-file="$CNF" --single-transaction --quick --routines --triggers --no-tablespaces $ign "$DB_NAME" || return 1
+        [ -n "$structonly" ] && { "$DUMP" --defaults-extra-file="$CNF" --no-data --no-tablespaces "$DB_NAME" $structonly || return 1; }
+    } | gzip -6 > "$W/db/zabbix-mysql.sql.gz"
+}
+
+dump_pgsql() {
+    local args=(-Fc) t
+    for t in $BIG; do args+=(--exclude-table-data="$t"); done
+    if [ -n "$DB_PASS" ]; then
+        PGPASSWORD="$DB_PASS" pg_dump ${DB_HOST:+-h "$DB_HOST"} ${DB_PORT:+-p "$DB_PORT"} -U "${DB_USER:-zabbix}" \
+            "${args[@]}" -f "$W/db/zabbix-pgsql.dump" "$DB_NAME"
+    else
+        runuser -u postgres -- pg_dump "${args[@]}" "$DB_NAME" > "$W/db/zabbix-pgsql.dump"
+    fi
+}
+
+case "$DB_TYPE" in
+    mysql) dump_mysql > "$T/db.err" 2>&1; rc=$? ;;
+    pgsql) dump_pgsql > "$T/db.err" 2>&1; rc=$? ;;
+    *)     echo "cannot tell whether Zabbix uses MySQL/MariaDB or PostgreSQL" > "$T/db.err"; rc=1 ;;
+esac
+if [ "$rc" -ne 0 ]; then
+    log "database dump failed: $(tail -3 "$T/db.err" | tr '\n' ' ')"
+    result error "Database dump failed: $(tail -1 "$T/db.err")"; exit 1
+fi
+
+# ------------------------------------------------------------------ 2) files
+LIST=( /etc/zabbix /usr/lib/zabbix/alertscripts /usr/lib/zabbix/externalscripts
+       /etc/nginx/conf.d/zabbix.conf /etc/apache2/conf-available/zabbix.conf /etc/httpd/conf.d/zabbix.conf
+       /etc/php-fpm.d/zabbix.conf /etc/zabbix-backup-ui.conf "${EXTRA[@]}" )
+for f in /etc/php/*/fpm/pool.d/zabbix-php-fpm.conf /etc/sudoers.d/*; do
+    [ -f "$f" ] || continue
+    case "$f" in /etc/sudoers.d/*) grep -qs zabbix "$f" || continue ;; esac
+    LIST+=("$f")
+done
+EXIST=(); for p in "${LIST[@]}"; do [ -e "$p" ] && EXIST+=("${p#/}"); done
+if [ ${#EXIST[@]} -gt 0 ]; then
+    tar -C / --exclude='*.log' --exclude='*.pid' -cf - "${EXIST[@]}" 2>/dev/null | tar -C "$W/files" -xf -
+fi
+VERSION=$(zabbix_server -V 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^ ]*' | head -1)
+VERSION=${VERSION:-unknown}
+
+# ------------------------------------------------------------------ 3) API export (a bonus: failures do not stop the backup)
+EXPORT="ok"
+if ! python3 -I "$PY" --export "$W/export" > "$T/export.out" 2>&1; then
+    EXPORT="failed ($(tail -1 "$T/export.out"))"
+    log "API export: $(tail -5 "$T/export.out" | tr '\n' ' ')"
+elif [ -s "$W/export/ERRORS.txt" ]; then
+    EXPORT="partial ($(wc -l < "$W/export/ERRORS.txt") sections skipped, see export/ERRORS.txt)"
+fi
+
+cat > "$W/RESTORE.txt" <<EOF
+Zabbix configuration backup - $(date '+%F %T') - host $(hostname) - Zabbix $VERSION - database $DB_TYPE '$DB_NAME'
+History and trends are NOT included (their tables are, empty).
+
+db/      Restore only on the SAME Zabbix version (or let a newer server upgrade it on start).
+         Stop zabbix-server first, restore into an empty database, then start it.
+           MySQL/MariaDB:  zcat db/zabbix-mysql.sql.gz | mysql zabbix
+           PostgreSQL:     pg_restore -U zabbix -d zabbix --clean --if-exists db/zabbix-pgsql.dump
+files/   Copy back what you need, e.g.:  cp -a files/etc/zabbix/. /etc/zabbix/
+export/  *.yaml  can be imported one at a time from the frontend (Data collection > Templates/Hosts/Maps > Import,
+                 Alerts > Media types > Import), also on a newer Zabbix version.
+         *.json  dashboards, actions, users and groups (no passwords), roles, global macros (secret values
+                 are not returned by the API), scripts, maintenances, discovery, regexps, settings.
+                 Reference copy: Zabbix has no import for these, recreate them by hand or with the API.
+
+This archive contains secrets: the database password, the API credentials in etc/zabbix-backup-ui.conf,
+media type tokens. Keep it private.
+EOF
+
+# ------------------------------------------------------------------ 4) final archive and rotation
+OUT="$DEST/zabbix-conf-$D.tar.gz"
+mkdir -p "$DEST"; chmod 700 "$DEST"
+if ! tar -C "$T" -czf "$OUT" "zabbix-conf-$D"; then
+    rm -f "$OUT"; result error "Cannot write $OUT (disk full?)"; exit 1
+fi
+chmod 600 "$OUT"
+ls -1t "$DEST"/zabbix-conf-*.tar.gz 2>/dev/null | tail -n +$((KEEP + 1)) | xargs -r rm -f --
+N=$(ls -1 "$DEST"/zabbix-conf-*.tar.gz | wc -l)
+DUR=$(( $(date +%s) - START ))
+FREE=$(df -h --output=avail "$DEST" | tail -1 | tr -d ' ')
+SIZE=$(du -h "$OUT" | cut -f1)
+log "created $OUT ($SIZE) in ${DUR}s"
+result ok "File: $OUT
+Size: $SIZE, done in ${DUR} s (Zabbix $VERSION, $DB_TYPE)
+API export: $EXPORT
+Backups kept: $N of $KEEP; free space: $FREE"

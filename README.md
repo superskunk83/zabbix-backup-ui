@@ -1,0 +1,88 @@
+# zabbix-backup-ui
+
+Back up your Zabbix configuration with one click from the Zabbix frontend.
+
+After installation, the host menu of your Zabbix server (Monitoring → Hosts, maps, problems, widgets) gets a
+**Backup → Backup Zabbix configuration** entry. Click it, confirm, and the result is shown in the script output
+window, with an optional Telegram notification. It also runs from the command line or from cron.
+
+Each run creates `/var/backups/zabbix-ui/zabbix-conf-YYYYMMDD-HHMMSS.tar.gz` (the last 10 are kept) with:
+
+| Folder | Content | Use it to |
+|---|---|---|
+| `db/` | database dump **without history, trends and audit log data** (their table structure is kept) | restore the whole configuration on the same Zabbix version |
+| `files/` | `/etc/zabbix`, alert and external scripts, the web server and PHP-FPM config for Zabbix, sudoers rules that mention zabbix, plus your `EXTRA_PATHS` | put the server files back |
+| `export/*.yaml` | templates, hosts, host and template groups, maps, images, media types (`configuration.export`, in batches of `EXPORT_BATCH`: large sets go to `export/<type>/part-NNN.yaml`) | import single objects from the frontend, also into a newer Zabbix |
+| `export/*.json` | dashboards, actions, users and user groups (no passwords), roles, global macros, scripts, maintenances, discovery rules, regexps, services, SLAs, settings | keep a readable reference, diff two backups, recreate objects with the API |
+| `RESTORE.txt` | restore instructions | |
+
+If one API section fails (for example a method your version does not have), the backup goes on and lists it in
+`export/ERRORS.txt`.
+
+## How it works
+
+```
+frontend → zabbix-server runs /usr/local/bin/zabbix-backup-ui-request as user "zabbix"
+           it only writes a request file to /var/lib/zabbix-backup-ui/ and waits for the result
+systemd:   zabbix-backup-ui.path sees the file → zabbix-backup-ui.service (root)
+           → /usr/local/sbin/zabbix-backup-ui → archive + result file (+ Telegram)
+```
+
+The `zabbix` user gets no sudo rights and no access to the archives: it can only ask for a backup.
+While a backup is running, a second request is ignored.
+
+## Requirements
+
+- Zabbix server 6.4, 7.x or 8.0 on a systemd Linux host (tested on Debian 13, Zabbix 8.0.0 LTS, MariaDB, nginx frontend, 2 vCPU / 4 GB VPS).
+- MySQL/MariaDB or PostgreSQL. The connection settings are read from `/etc/zabbix/zabbix_server.conf`.
+  With an empty `DBPassword`, MySQL is reached as root through the local socket and PostgreSQL as the
+  `postgres` user.
+- `python3` (standard library only), and `mysqldump`/`mariadb-dump` or `pg_dump`.
+- An API token of a **Super admin** user (Users → API tokens). Lower roles work too, but some sections
+  (users, roles, authentication) will be skipped.
+- `EnableGlobalScripts=1` in `zabbix_server.conf`. It is off by default on new installations since Zabbix 7.0.
+  Note that it enables **all** global scripts set to run on the server, not just this one.
+
+## Install
+
+```bash
+git clone https://github.com/superskunk83/zabbix-backup-ui.git && cd zabbix-backup-ui
+# or, from the zip: unzip zabbix-backup-ui-community.zip -d zabbix-backup-ui && cd zabbix-backup-ui
+sudo bash install.sh               # installs the files and creates /etc/zabbix-backup-ui.conf
+sudo nano /etc/zabbix-backup-ui.conf   # API URL and token, optional Telegram
+sudo bash install.sh               # creates the frontend entry
+# or, to also set EnableGlobalScripts=1 and restart zabbix-server:
+sudo bash install.sh --enable-global-scripts
+
+sudo /usr/local/sbin/zabbix-backup-ui     # first test from the command line
+```
+
+The entry is limited to the host group of the `ZBX_SERVER_HOST` host and to the `ZBX_USERGROUP` user group
+(Super admins can always run it). Running `install.sh` again updates it instead of creating a duplicate.
+
+A scheduled backup too? Add a cron line, for example:
+`30 3 * * 0 root /usr/local/sbin/zabbix-backup-ui >/dev/null 2>&1`
+
+## Notes
+
+- The frontend waits at most 60 seconds for a script. The request helper waits 45: if the backup takes longer,
+  the window says it has started and the result arrives only by notification and in the log.
+- Logs: `/var/log/zabbix-backup-ui.log` and `journalctl -u zabbix-backup-ui`.
+- **The archives contain secrets**: the database password, your API token (the config file is included),
+  media type tokens. They are root-only (600); copy them off the server in a safe way.
+- **TimescaleDB**: history data lives in chunk tables that `--exclude-table-data` does not skip, so the dump
+  can be large. Not handled.
+- Database credentials stored in a Vault (`DBVaultPath`) are not supported.
+- On SELinux systems (RHEL and clones) zabbix-server may need a policy to write to `/var/lib/zabbix-backup-ui`.
+
+## Uninstall
+
+```bash
+sudo bash install.sh --uninstall
+```
+
+The archives and `/etc/zabbix-backup-ui.conf` are kept. `EnableGlobalScripts` is left as it is.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
