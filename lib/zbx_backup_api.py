@@ -6,25 +6,36 @@
   --create-script CMD NAME     create/update the frontend global script
   --delete-script NAME         remove it
 
-Settings: /etc/zabbix-backup-ui.conf (or the file in $ZBX_BACKUP_UI_CONF). Secrets are never printed.
+Settings: /etc/zabbix-backup-ui.conf. Secrets are never printed.
 """
-import json, os, sys, urllib.parse, urllib.request
+import json, os, stat, sys, urllib.parse, urllib.request
 
-CONF = os.environ.get('ZBX_BACKUP_UI_CONF', '/etc/zabbix-backup-ui.conf')
+CONF = '/etc/zabbix-backup-ui.conf'
+st = os.stat(CONF)
+if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+    raise SystemExit(f'{CONF} must be owned by root and not writable by group/others')
 CFG = {}
 for line in open(CONF, encoding='utf-8'):
     line = line.strip()
     if '=' in line and not line.startswith('#'):
         k, v = line.split('=', 1); CFG[k.strip()] = v.strip().strip('"').strip("'")
 URL = CFG.get('ZBX_API_URL') or 'http://127.0.0.1/zabbix/api_jsonrpc.php'
+_u = urllib.parse.urlsplit(URL)
+if _u.scheme not in ('http', 'https') or (_u.scheme == 'http' and _u.hostname not in ('127.0.0.1', 'localhost', '::1')):
+    raise SystemExit('ZBX_API_URL must be https, or http only on localhost (the token travels with every request)')
 
 class ApiError(Exception): pass
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow redirects: urllib would resend the Authorization header to the new location."""
+    def redirect_request(self, *a, **k): return None
+_opener = urllib.request.build_opener(_NoRedirect)
 
 def api(method, params, tok=None, timeout=60):
     h = {'Content-Type': 'application/json-rpc'}
     if tok: h['Authorization'] = 'Bearer ' + tok
     req = urllib.request.Request(URL, json.dumps({'jsonrpc': '2.0', 'method': method, 'params': params, 'id': 1}).encode(), h)
-    r = json.load(urllib.request.urlopen(req, timeout=timeout))
+    r = json.load(_opener.open(req, timeout=timeout))
     if 'error' in r: raise ApiError(f"{method}: {r['error'].get('data') or r['error'].get('message')}")
     return r['result']
 
@@ -133,7 +144,7 @@ def notify(text):
     token, chat = CFG.get('TG_TOKEN'), CFG.get('TG_CHAT')
     if not (token and chat): return  # notifications disabled
     data = urllib.parse.urlencode({'chat_id': chat, 'text': text, 'disable_web_page_preview': 'true'}).encode()
-    try: urllib.request.urlopen(f'https://api.telegram.org/bot{token}/sendMessage', data, timeout=20)
+    try: _opener.open(f'https://api.telegram.org/bot{token}/sendMessage', data, timeout=20)
     except Exception: raise SystemExit('Telegram notification failed')  # no URL (with the token) in the logs
 
 # ---------------------------------------------------------------- frontend global script

@@ -50,7 +50,7 @@ if [ ! -e "$CONF" ]; then
     echo "Files installed. Now edit $CONF (API URL and token), then run ./install.sh again."
     exit 0
 fi
-chmod 600 "$CONF"
+chown root:root "$CONF"; chmod 600 "$CONF"
 
 if ! grep -qE '^[[:space:]]*EnableGlobalScripts[[:space:]]*=[[:space:]]*1[[:space:]]*$' "$ZCONF"; then
     if [ "${1:-}" = "--enable-global-scripts" ]; then

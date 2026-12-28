@@ -21,6 +21,10 @@ cfg() { local v; v=$(grep -E "^[[:space:]]*$1=" "$2" 2>/dev/null | tail -1 | cut
 
 [ "$(id -u)" = 0 ] || { echo "Run as root."; exit 1; }
 [ -r "$CONF" ] || { echo "Missing $CONF"; exit 1; }
+# the config decides what root reads and where it writes: refuse it if someone else could have changed it
+if [ "$(stat -c %u "$CONF")" != 0 ] || [ -n "$(find "$CONF" -perm /022)" ]; then
+    echo "$CONF must be owned by root and not writable by group/others"; exit 1
+fi
 [ -r "$ZCONF" ] || { echo "Missing $ZCONF"; exit 1; }
 DEST=$(cfg DEST "$CONF"); DEST=${DEST:-/var/backups/zabbix-ui}
 KEEP=$(cfg KEEP "$CONF"); [[ "$KEEP" =~ ^[0-9]+$ ]] && [ "$KEEP" -gt 0 ] || KEEP=10
@@ -33,7 +37,9 @@ read -r -a EXTRA <<< "$(cfg EXTRA_PATHS "$CONF")"
 ID=""; ORIGIN="from the command line"
 if [ "${1:-}" = "--from-ui" ]; then
     ID=$(date +%s%N)
-    rm -f "$SPOOL/queue/request"
+    # empty the queue whatever was put there (files, symlinks, directories): -delete never follows symlinks,
+    # and a leftover would make the path unit start the service again and again
+    find "$SPOOL/queue" -mindepth 1 -xdev -delete 2>/dev/null
     ORIGIN="from the Zabbix frontend"
 fi
 
@@ -79,6 +85,7 @@ if [ -z "$DB_TYPE" ]; then
     fi
 fi
 DB_NAME=$(cfg DBName "$ZCONF"); DB_NAME=${DB_NAME:-zabbix}
+[[ "$DB_NAME" =~ ^[A-Za-z0-9_$-]+$ ]] || { result error "Unexpected DBName in $ZCONF"; exit 1; }
 DB_USER=$(cfg DBUser "$ZCONF")
 DB_PASS=$(cfg DBPassword "$ZCONF")
 DB_HOST=$(cfg DBHost "$ZCONF")

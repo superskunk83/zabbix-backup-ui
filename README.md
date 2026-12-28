@@ -37,6 +37,10 @@ systemd:   zabbix-backup-ui.path sees the file → zabbix-backup-ui.service (roo
 - Requests are rate limited (`MIN_INTERVAL`, default 60 s) and never run in parallel.
 - The frontend entry is limited to one host group and one user group (`ZBX_USERGROUP`, plus Super admins).
   If the user group does not exist the installer stops instead of opening the entry to everyone.
+- The root side refuses a config file not owned by root or writable by others, an `http://` API URL that is not
+  localhost, and never follows HTTP redirects (they would carry the token elsewhere).
+- The service runs in a systemd sandbox (`ProtectSystem=full`, `PrivateTmp`, `NoNewPrivileges`, ...). Because of
+  `ProtectSystem=full`, `DEST` cannot be under `/usr`, `/boot` or `/etc`.
 - Anything running as the `zabbix` user (zabbix-server, and zabbix-agent2 if it runs on the same host) can request
   a backup. That is the whole extent of it.
 
